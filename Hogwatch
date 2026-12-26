@@ -1,0 +1,475 @@
+# Copyright (c) 2026 Anvil-Sec.com
+# SPDX-License-Identifier: MIT
+# https://github.com/Anvil-Sec/PowerShell
+<#
+.SYNOPSIS
+    Live CPU, RAM and GPU monitor for a PowerShell window.
+.DESCRIPTION
+    Keys: C = sort by CPU, M = sort by memory, P = pause, Q or Esc = quit.
+.PARAMETER Interval
+    Seconds between updates (default 1).
+.PARAMETER Snapshot
+    Print a single plain-text reading and exit.
+.EXAMPLE
+    .\monitor.ps1
+.EXAMPLE
+    .\monitor.ps1 -Interval 2
+#>
+[CmdletBinding()]
+param(
+    [ValidateRange(0.5, 60)][double]$Interval = 1,
+    [switch]$Snapshot,
+    [ValidateRange(50, 400)][int]$SnapshotWidth = 110,
+    [ValidateRange(16, 200)][int]$SnapshotHeight = 40
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Symbols are built from codes so the file stays plain ASCII
+# (Windows PowerShell 5.1 misreads UTF-8 scripts that have no BOM).
+$Esc  = [string][char]27
+$Full = [char]0x2588; $Half = [char]0x2584; $Dot = [char]0x00B7
+$HL = [string][char]0x2500; $VL = [string][char]0x2502
+$TL = [string][char]0x250C; $TR = [string][char]0x2510
+$BL = [string][char]0x2514; $BR = [string][char]0x2518
+
+$Degree = [string][char]0x00B0
+
+$Blue = '96'; $Purple = '95'; $Green = '92'; $Grey = '90'; $White = '97'
+
+# ---------- Readings ----------
+
+$procCategory = New-Object Diagnostics.PerformanceCounterCategory 'Process'
+$cpuCategory  = New-Object Diagnostics.PerformanceCounterCategory 'Processor Information'
+$memCategory  = New-Object Diagnostics.PerformanceCounterCategory 'Memory'
+
+$gpuCategory    = New-Object Diagnostics.PerformanceCounterCategory 'GPU Engine'
+$gpuMemCategory = New-Object Diagnostics.PerformanceCounterCategory 'GPU Adapter Memory'
+
+function Read-Raw {
+    $raw = @{ Cpu = $cpuCategory.ReadCategory(); Mem = $memCategory.ReadCategory(); Proc = $procCategory.ReadCategory() }
+    if ($gpus.Count) {
+        $raw.Gpu = $gpuCategory.ReadCategory()
+        $raw.GpuMem = $gpuMemCategory.ReadCategory()
+    }
+    $raw
+}
+
+# Real GPUs, named from the registry and matched to the counters by adapter ID (LUID).
+function Get-GpuList {
+    try { $present = @($gpuMemCategory.ReadCategory()['dedicated usage'].Keys) } catch { return }
+    $found = foreach ($key in Get-ChildItem HKLM:\SOFTWARE\Microsoft\DirectX -ErrorAction SilentlyContinue) {
+        $p = Get-ItemProperty $key.PSPath
+        if (-not $p.Description -or $p.Description -match '^Microsoft (Basic|Remote)') { continue }
+        $luid = [long]$p.AdapterLuid
+        $id = 'luid_0x{0:x8}_0x{1:x8}' -f ($luid -shr 32), ($luid -band 0xFFFFFFFFL)
+        $instance = $present | Where-Object { $_ -like "${id}_*" } | Select-Object -First 1
+        if (-not $instance) { continue }
+        [pscustomobject]@{
+            Id = $id; Luid = $luid; MemInstance = $instance; NvIndex = -1
+            Name      = ($p.Description -replace '\((R|TM)\)|NVIDIA GeForce|Laptop GPU|Graphics', '' -replace '\s+', ' ').Trim()
+            IsNvidia  = $p.Description -match 'NVIDIA'
+            Dedicated = [double]$p.DedicatedVideoMemory; Shared = [double]$p.SharedSystemMemory
+            History   = New-Object Collections.Generic.List[double]
+        }
+    }
+    $next = 0
+    foreach ($g in @($found | Sort-Object Luid)) {
+        if ($g.IsNvidia) { $g.NvIndex = $next++ }
+        $g
+    }
+}
+
+# NVIDIA's driver library supplies temperature and power, which Windows' counters lack.
+function Connect-Nvidia {
+    if (-not (Test-Path "$env:SystemRoot\System32\nvml.dll")) { return $false }
+    try {
+        Add-Type -Namespace Monitor -Name Nvml -MemberDefinition @'
+[DllImport("nvml.dll")] public static extern int nvmlInit_v2();
+[DllImport("nvml.dll")] public static extern int nvmlShutdown();
+[DllImport("nvml.dll")] public static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
+[DllImport("nvml.dll")] public static extern int nvmlDeviceGetTemperature(IntPtr device, int sensor, out uint celsius);
+[DllImport("nvml.dll")] public static extern int nvmlDeviceGetPowerUsage(IntPtr device, out uint milliwatts);
+'@
+        return [Monitor.Nvml]::nvmlInit_v2() -eq 0
+    } catch { return $false }
+}
+
+$engineCache = @{}   # counter instance name -> adapter, engine and type
+
+function Get-GpuReading($old, $new) {
+    # Add up each engine's use across processes. Like Task Manager, a GPU's
+    # overall figure is that of its busiest engine.
+    $engines = @{}
+    $before = $old.Gpu['utilization percentage']
+    foreach ($item in $new.Gpu['utilization percentage'].Values) {
+        $name = $item.InstanceName
+        $part = $engineCache[$name]
+        if (-not $part) {
+            if ($name -notmatch '(luid_0x[0-9a-f]+_0x[0-9a-f]+)_phys_\d+_eng_(\d+)_engtype_(.*)$') { continue }
+            $part = @{ Id = $Matches[1].ToLower(); Key = "$($Matches[1])|$($Matches[2])".ToLower(); Type = $Matches[3] }
+            if ($engineCache.Count -gt 20000) { $engineCache.Clear() }
+            $engineCache[$name] = $part
+        }
+        $prev = $before[$name]
+        if (-not $prev) { continue }
+        $busy = $item.RawValue - $prev.RawValue
+        $ticks = $item.Sample.TimeStamp100nSec - $prev.Sample.TimeStamp100nSec
+        if ($busy -le 0 -or $ticks -le 0) { continue }
+        if (-not $engines.ContainsKey($part.Key)) { $engines[$part.Key] = @{ Id = $part.Id; Type = $part.Type; Pct = 0.0 } }
+        $engines[$part.Key].Pct += 100.0 * $busy / $ticks
+    }
+
+    foreach ($g in $gpus) {
+        $r = @{ Name = $g.Name; History = $g.History; Pct = 0.0; '3D' = 0.0; Compute = 0.0; Video = 0.0; Copy = 0.0; Extra = '' }
+        foreach ($e in $engines.Values) {
+            if ($e.Id -ne $g.Id) { continue }
+            $pct = Limit-Percent $e.Pct
+            $r.Pct = [Math]::Max($r.Pct, $pct)
+            $kind = switch -Regex ($e.Type) { '^3D' { '3D' } 'Compute|Cuda' { 'Compute' } '^Video' { 'Video' } '^Copy' { 'Copy' } }
+            if ($kind) { $r[$kind] = [Math]::Max($r[$kind], $pct) }
+        }
+        # Built-in GPUs borrow system RAM, so show shared memory for those.
+        $r.OwnMemory = $g.Dedicated -ge 512MB
+        $counter = if ($r.OwnMemory) { 'dedicated usage' } else { 'shared usage' }
+        $r.MemTotal = if ($r.OwnMemory) { $g.Dedicated } else { $g.Shared }
+        $memItem = $new.GpuMem[$counter][$g.MemInstance]
+        $r.MemUsed = if ($memItem) { [double]$memItem.RawValue } else { 0.0 }
+
+        if ($hasNvml -and $g.NvIndex -ge 0) {
+            $device = [IntPtr]::Zero; $value = [uint32]0
+            if ([Monitor.Nvml]::nvmlDeviceGetHandleByIndex_v2($g.NvIndex, [ref]$device) -eq 0) {
+                if ([Monitor.Nvml]::nvmlDeviceGetTemperature($device, 0, [ref]$value) -eq 0) { $r.Extra += "  $value$($Degree)C" }
+                if ([Monitor.Nvml]::nvmlDeviceGetPowerUsage($device, [ref]$value) -eq 0) { $r.Extra += '  {0:N0} W' -f ($value / 1000) }
+            }
+        }
+        $r
+    }
+}
+
+function Get-Rate($old, $new, [string]$counter, [string]$instance) {
+    $a = $old[$counter][$instance]; $b = $new[$counter][$instance]
+    if ($null -eq $a -or $null -eq $b) { return 0.0 }
+    [double][Diagnostics.CounterSample]::Calculate($a.Sample, $b.Sample)
+}
+
+function Limit-Percent([double]$v) { [Math]::Max(0.0, [Math]::Min(100.0, $v)) }
+
+function Get-Reading($old, $new, $info) {
+    # "% Processor Utility" is the counter Task Manager shows.
+    $cores = foreach ($name in $info.CoreNames) {
+        Limit-Percent (Get-Rate $old.Cpu $new.Cpu '% processor utility' $name)
+    }
+
+    $mem = @{}
+    foreach ($key in 'available bytes', 'committed bytes', 'commit limit', 'modified page list bytes',
+        'standby cache reserve bytes', 'standby cache normal priority bytes', 'standby cache core bytes') {
+        foreach ($item in $new.Mem[$key].Values) { $mem[$key] = [double]$item.RawValue }
+    }
+    $used = $info.TotalRam - $mem['available bytes']
+
+    # Per-process figures, matched by process ID and then added up by name.
+    $before = @{}
+    $oldIds = $old.Proc['id process']
+    foreach ($item in $old.Proc['% processor time'].Values) {
+        $before[$oldIds[$item.InstanceName].RawValue] = $item
+    }
+    $groups = @{}; $count = 0
+    $ids = $new.Proc['id process']; $private = $new.Proc['working set - private']
+    foreach ($item in $new.Proc['% processor time'].Values) {
+        $instance = $item.InstanceName
+        if ($instance -eq '_total' -or $instance -eq 'idle') { continue }
+        $count++
+        $name = $instance -replace '#\d+$', ''
+        if (-not $groups.ContainsKey($name)) {
+            $groups[$name] = [pscustomobject]@{ Name = $name; Count = 0; Cpu = 0.0; Ram = 0.0 }
+        }
+        $g = $groups[$name]
+        $g.Count++
+        $g.Ram += $private[$instance].RawValue
+        $prev = $before[$ids[$instance].RawValue]
+        if ($prev) {
+            $ticks = $item.Sample.TimeStamp100nSec - $prev.Sample.TimeStamp100nSec
+            $busy = $item.RawValue - $prev.RawValue
+            if ($ticks -gt 0 -and $busy -gt 0) { $g.Cpu += 100.0 * $busy / $ticks / $info.CoreNames.Count }
+        }
+    }
+
+    @{
+        Cpu       = Limit-Percent (Get-Rate $old.Cpu $new.Cpu '% processor utility' '_total')
+        Cores     = @($cores)
+        Ghz       = $info.BaseMhz * (Get-Rate $old.Cpu $new.Cpu '% processor performance' '_total') / 100000
+        RamUsed   = $used
+        RamPct    = Limit-Percent (100 * $used / $info.TotalRam)
+        Available = $mem['available bytes']
+        Committed = $mem['committed bytes']
+        Limit     = $mem['commit limit']
+        Cached    = $mem['modified page list bytes'] + $mem['standby cache reserve bytes'] +
+                    $mem['standby cache normal priority bytes'] + $mem['standby cache core bytes']
+        Groups    = @($groups.Values)
+        ProcCount = $count
+        Gpus      = @(if ($gpus.Count) { Get-GpuReading $old $new })
+    }
+}
+
+# ---------- Drawing ----------
+
+function Format-Fit([string]$text, [int]$width) {
+    if ($width -le 0) { return '' }
+    if ($text.Length -gt $width) { return $text.Substring(0, $width) }
+    $text.PadRight($width)
+}
+
+function Add-Color([string]$text, [string]$color) { "$Esc[${color}m$text$Esc[0m" }
+
+function Format-Size([double]$bytes) {
+    if ($bytes -ge 1GB) { '{0:N1} GB' -f ($bytes / 1GB) } else { '{0:N0} MB' -f ($bytes / 1MB) }
+}
+
+function Get-LoadColor([double]$pct) {
+    if ($pct -ge 85) { '91' } elseif ($pct -ge 60) { '93' } else { '92' }
+}
+
+function New-Bar([double]$pct, [int]$width, [string]$color) {
+    $n = [int][Math]::Round($pct / 100 * $width)
+    (Add-Color ([string]$Full * $n) $color) + (Add-Color ([string]$Dot * ($width - $n)) $Grey)
+}
+
+# Wraps lines (each already $width - 4 visible characters) in a titled box.
+function New-Box([string]$title, [string[]]$body, [int]$width, [string]$color) {
+    $title = " $title "
+    if ($title.Length -gt $width - 4) { $title = $title.Substring(0, $width - 4) }
+    (Add-Color "$TL$HL" $color) + (Add-Color $title $White) +
+        (Add-Color (($HL * ($width - 3 - $title.Length)) + $TR) $color)
+    foreach ($line in $body) { (Add-Color $VL $color) + " $line " + (Add-Color $VL $color) }
+    Add-Color ($BL + ($HL * ($width - 2)) + $BR) $color
+}
+
+# Scrolling history graph, newest reading on the right, two levels per row.
+function New-Graph($history, [int]$width, [int]$height, [string]$color) {
+    $skip = $history.Count - $width
+    $levels = New-Object 'int[]' $width
+    for ($x = 0; $x -lt $width; $x++) {
+        $i = $x + $skip
+        if ($i -ge 0) { $levels[$x] = [Math]::Max(1, [int][Math]::Round($history[$i] / 100 * $height * 2)) }
+    }
+    for ($row = $height - 1; $row -ge 0; $row--) {
+        $chars = New-Object 'char[]' $width
+        for ($x = 0; $x -lt $width; $x++) {
+            $rest = $levels[$x] - 2 * $row
+            $chars[$x] = if ($rest -ge 2) { $Full } elseif ($rest -eq 1) { $Half } else { ' ' }
+        }
+        Add-Color (-join $chars) $color
+    }
+}
+
+function New-Frame($r, $info, $cpuHistory, $ramHistory, [int]$width, [int]$height, [string]$sort, [bool]$paused) {
+    $inner = $width - 4
+    $wide = $width -ge 90
+    $panelW = if ($wide) { [int][Math]::Floor(($width - 1) / 2) } else { $width }
+    $ramW = if ($wide) { $width - 1 - $panelW } else { $width }
+
+    # Per-core grid
+    $cellW = 18
+    $perRow = [Math]::Max(1, [int][Math]::Floor(($inner + 2) / ($cellW + 2)))
+    $coreRows = [int][Math]::Ceiling($r.Cores.Count / $perRow)
+
+    # Share out the height: title and footer, then panels, cores, processes.
+    # GPUs get graph panels if there is room, otherwise one line each.
+    $panels = if ($wide) { 1 } else { 2 }
+    $gpuCount = $r.Gpus.Count
+    $gpuPanels = if ($wide) { [int][Math]::Ceiling($gpuCount / 2) } else { $gpuCount }
+    $free = $height - 2 - 4 * $panels
+    $gpuMode = 'None'
+    if ($gpuCount -and ($free - 4 * $gpuPanels) -ge (2 * ($panels + $gpuPanels) + 6)) {
+        $gpuMode = 'Graph'; $panels += $gpuPanels; $free -= 4 * $gpuPanels
+    } elseif ($gpuCount -and ($free - $gpuCount - 2) -ge $panels) {
+        $gpuMode = 'Line'; $free -= $gpuCount + 2
+    }
+    $showCores = ($free - $coreRows - 2) -ge (3 * $panels + 6)
+    if ($showCores) { $free -= $coreRows + 2 }
+    $graphH = [Math]::Min(12, [Math]::Max(2, [int][Math]::Floor($free * 0.45 / $panels)))
+    $procRows = $free - $graphH * $panels - 3
+    if ($procRows -lt 1) {
+        $procRows = 0
+        $graphH = [Math]::Max(1, [int][Math]::Floor($free / $panels))
+    }
+
+    $lines = New-Object Collections.Generic.List[string]
+    $up = [TimeSpan]::FromMilliseconds([double]$info.UptimeBase + $info.Clock.ElapsedMilliseconds)
+    $status = if ($paused) { 'PAUSED' } else { Get-Date -Format 'HH:mm:ss' }
+    $right = "up $($up.Days)d $($up.Hours)h $($up.Minutes)m   $status"
+    $lines.Add((Add-Color ((Format-Fit " $($info.CpuName)" ($width - $right.Length - 3)) + '  ') $White) + (Add-Color "$right " $Grey))
+
+    $cpuBody = @(New-Graph $cpuHistory ($panelW - 4) $graphH $Blue) + @(
+        (Format-Fit ('Speed {0:N2} GHz   Processes {1}' -f $r.Ghz, $r.ProcCount) ($panelW - 4))
+        (Format-Fit "Logical processors $($r.Cores.Count)" ($panelW - 4)))
+    $cpuBox = @(New-Box ('CPU  {0:N0}%' -f $r.Cpu) $cpuBody $panelW $Blue)
+
+    $ramBody = @(New-Graph $ramHistory ($ramW - 4) $graphH $Purple) + @(
+        (Format-Fit "Available $(Format-Size $r.Available)   Cached $(Format-Size $r.Cached)" ($ramW - 4))
+        (Format-Fit "Committed $(Format-Size $r.Committed) of $(Format-Size $r.Limit)" ($ramW - 4)))
+    $ramTitle = "Memory  $(Format-Size $r.RamUsed) of $(Format-Size $info.TotalRam)  ({0:N0}%)" -f $r.RamPct
+    $ramBox = @(New-Box $ramTitle $ramBody $ramW $Purple)
+
+    if ($wide) {
+        for ($i = 0; $i -lt $cpuBox.Count; $i++) { $lines.Add($cpuBox[$i] + ' ' + $ramBox[$i]) }
+    } else {
+        $lines.AddRange([string[]]$cpuBox); $lines.AddRange([string[]]$ramBox)
+    }
+
+    if ($gpuMode -eq 'Graph') {
+        $boxes = New-Object Collections.Generic.List[object]
+        for ($i = 0; $i -lt $gpuCount; $i++) {
+            $g = $r.Gpus[$i]
+            $w = if ($wide -and $i % 2) { $ramW } else { $panelW }
+            $label = if ($g.OwnMemory) { 'Memory' } else { 'Shared memory' }
+            $body = @(New-Graph $g.History ($w - 4) $graphH $Green) + @(
+                (Format-Fit ('3D {0:N0}%  Compute {1:N0}%  Video {2:N0}%  Copy {3:N0}%' -f $g.'3D', $g.Compute, $g.Video, $g.Copy) ($w - 4))
+                (Format-Fit "$label $(Format-Size $g.MemUsed) of $(Format-Size $g.MemTotal)$($g.Extra)" ($w - 4)))
+            $boxes.Add(@(New-Box ('GPU {0}  {1:N0}%  {2}' -f $i, $g.Pct, $g.Name) $body $w $Green))
+        }
+        if ($wide) {
+            for ($i = 0; $i -lt $gpuCount; $i += 2) {
+                for ($n = 0; $n -lt $boxes[$i].Count; $n++) {
+                    $second = if ($i + 1 -lt $gpuCount) { $boxes[$i + 1][$n] } else { ' ' * $ramW }
+                    $lines.Add($boxes[$i][$n] + ' ' + $second)
+                }
+            }
+        } else { foreach ($box in $boxes) { $lines.AddRange([string[]]$box) } }
+    } elseif ($gpuMode -eq 'Line') {
+        $body = foreach ($g in $r.Gpus) {
+            $tail = '{0,4:N0}%  {1,8}{2}' -f $g.Pct, (Format-Size $g.MemUsed), $g.Extra
+            if ($tail.Length -gt $inner - 22) { $tail = $tail -replace '\s+\d+ W$', '' }
+            (Format-Fit $g.Name 13) + ' ' + (New-Bar $g.Pct 8 (Get-LoadColor $g.Pct)) + (Format-Fit $tail ($inner - 22))
+        }
+        $lines.AddRange([string[]]@(New-Box 'GPUs' @($body) $width $Green))
+    }
+
+    if ($showCores) {
+        $body = for ($row = 0; $row -lt $coreRows; $row++) {
+            $text = ''; $used = 0
+            for ($c = $row * $perRow; $c -lt [Math]::Min($r.Cores.Count, ($row + 1) * $perRow); $c++) {
+                if ($used) { $text += '  '; $used += 2 }
+                $pct = $r.Cores[$c]
+                $text += (Add-Color ('{0,3} ' -f $c) $Grey) + (New-Bar $pct 9 (Get-LoadColor $pct)) + ('{0,4:N0}%' -f $pct)
+                $used += $cellW
+            }
+            $text + (' ' * [Math]::Max(0, $inner - $used))
+        }
+        $lines.AddRange([string[]]@(New-Box 'Logical processors' @($body) $width $Grey))
+    }
+
+    if ($procRows -gt 0) {
+        $nameW = $inner - 22
+        $cpuHead = if ($sort -eq 'Cpu') { 'CPU v' } else { 'CPU' }
+        $ramHead = if ($sort -eq 'Ram') { 'Memory v' } else { 'Memory' }
+        $body = @(Add-Color ((Format-Fit 'Name' $nameW) + ('{0,9}{1,13}' -f $cpuHead, $ramHead)) $Grey)
+        $other = if ($sort -eq 'Cpu') { 'Ram' } else { 'Cpu' }
+        $top = @($r.Groups | Sort-Object $sort, $other -Descending | Select-Object -First $procRows)
+        for ($i = 0; $i -lt $procRows; $i++) {
+            if ($i -lt $top.Count) {
+                $p = $top[$i]
+                $name = if ($p.Count -gt 1) { "$($p.Name) ($($p.Count))" } else { $p.Name }
+                $body += (Format-Fit $name $nameW) + ('{0,8:N1}%{1,13}' -f $p.Cpu, (Format-Size $p.Ram))
+            } else { $body += ' ' * $inner }
+        }
+        $lines.AddRange([string[]]@(New-Box 'Processes' $body $width $Grey))
+    }
+
+    while ($lines.Count -lt $height - 1) { $lines.Add(' ' * $width) }
+    # The site name sits at the far right, and is left out if it would not fit.
+    $keys = ' C sort by CPU   M sort by memory   P pause   Q quit'
+    $site = 'Anvil-Sec.com '
+    if ($keys.Length + 3 + $site.Length -gt $width) { $site = '' }
+    $lines.Add((Add-Color (Format-Fit $keys ($width - $site.Length)) $Grey) + (Add-Color $site $White))
+    , $lines.ToArray()
+}
+
+# ---------- Main ----------
+
+if (-not $Snapshot -and ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected)) {
+    throw 'The live view needs a real PowerShell window. Use -Snapshot for a single plain-text reading.'
+}
+if (-not $Snapshot) { Write-Host 'Starting monitor...' }
+
+$gpus = @(Get-GpuList)
+$hasNvml = @($gpus | Where-Object IsNvidia).Count -gt 0 -and (Connect-Nvidia)
+$old = Read-Raw
+$os =Get-CimInstance Win32_OperatingSystem
+$cpu = @(Get-CimInstance Win32_Processor)[0]
+$info = @{
+    CpuName    = ($cpu.Name -replace '\s+', ' ').Trim()
+    BaseMhz    = [double]$cpu.MaxClockSpeed
+    TotalRam   = [double]$os.TotalVisibleMemorySize * 1KB
+    UptimeBase = ((Get-Date) - $os.LastBootUpTime).TotalMilliseconds
+    Clock      = [Diagnostics.Stopwatch]::StartNew()
+    CoreNames  = @($old.Cpu['% processor utility'].Keys | Where-Object { $_ -match '^\d+,\d+$' } |
+        Sort-Object { [int]($_ -split ',')[0] }, { [int]($_ -split ',')[1] })
+}
+$cpuHistory = New-Object Collections.Generic.List[double]
+$ramHistory = New-Object Collections.Generic.List[double]
+$sort = 'Cpu'
+
+if ($Snapshot) {
+    Start-Sleep -Milliseconds ([int]($Interval * 1000))
+    $reading = Get-Reading $old (Read-Raw) $info
+    $cpuHistory.Add($reading.Cpu); $ramHistory.Add($reading.RamPct)
+    foreach ($g in $reading.Gpus) { $g.History.Add($g.Pct) }
+    (New-Frame $reading $info $cpuHistory $ramHistory $SnapshotWidth $SnapshotHeight $sort $false) -replace "$Esc\[\d+m", ''
+    return
+}
+
+$savedEncoding = [Console]::OutputEncoding
+$paused = $false; $quit = $false; $reading = $null; $size = ''
+try {
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+    [Console]::Write("$Esc[?1049h$Esc[?25l$Esc[2J")   # separate screen, cursor hidden
+    Start-Sleep -Milliseconds 300
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+
+    while (-not $quit) {
+        $redraw = $false
+        if ($null -eq $reading -or (-not $paused -and $timer.Elapsed.TotalSeconds -ge $Interval)) {
+            $timer.Restart()
+            $new = Read-Raw
+            $reading = Get-Reading $old $new $info
+            $old = $new
+            $cpuHistory.Add($reading.Cpu); $ramHistory.Add($reading.RamPct)
+            if ($cpuHistory.Count -gt 500) { $cpuHistory.RemoveAt(0); $ramHistory.RemoveAt(0) }
+            foreach ($g in $reading.Gpus) {
+                $g.History.Add($g.Pct)
+                if ($g.History.Count -gt 500) { $g.History.RemoveAt(0) }
+            }
+            $redraw = $true
+        }
+
+        while ([Console]::KeyAvailable) {
+            switch ([Console]::ReadKey($true).Key) {
+                'Q' { $quit = $true }
+                'Escape' { $quit = $true }
+                'C' { $sort = 'Cpu'; $redraw = $true }
+                'M' { $sort = 'Ram'; $redraw = $true }
+                'P' { $paused = -not $paused; $redraw = $true }
+            }
+        }
+
+        $w = [Console]::WindowWidth - 1; $h = [Console]::WindowHeight
+        if ("$w,$h" -ne $size) { $size = "$w,$h"; [Console]::Write("$Esc[2J"); $redraw = $true }
+
+        if ($redraw -and -not $quit) {
+            if ($w -lt 50 -or $h -lt 16) {
+                [Console]::Write("$Esc[H" + (Format-Fit 'Please make the window larger.' $w))
+            } else {
+                $frame = New-Frame $reading $info $cpuHistory $ramHistory $w $h $sort $paused
+                [Console]::Write("$Esc[H" + ($frame -join "`r`n"))
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+}
+finally {
+    [Console]::Write("$Esc[0m$Esc[?25h$Esc[?1049l")
+    [Console]::OutputEncoding = $savedEncoding
+    if ($hasNvml) { [void][Monitor.Nvml]::nvmlShutdown() }
+}
